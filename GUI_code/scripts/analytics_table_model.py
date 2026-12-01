@@ -1,5 +1,16 @@
+import math
+
 import pandas as pd
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtGui import QBrush, QColor, QFont
+
+
+_INTEGER_COLUMNS = {"Number_of_nodes", "Mode_Index"}
+_TWO_DECIMAL_COLUMNS = {"Displacement_Ratio", "Stress_Gain [MPa/µm]"}
+_YIELD_COLORS = {
+    "Pass": ("#1B5E20", "#E8F5E9", True),
+    "Fail": ("#B71C1C", "#FFEBEE", True),
+}
 
 
 class DataFrameTableModel(QAbstractTableModel):
@@ -31,16 +42,53 @@ class DataFrameTableModel(QAbstractTableModel):
         if role == Qt.TextAlignmentRole:
             return Qt.AlignCenter
 
+        value = self._df.iat[index.row(), index.column()]
+        col_name = str(self._df.columns[index.column()])
+
+        if col_name == "Yield_Status":
+            status_text = "" if pd.isna(value) else str(value).strip()
+            style = _YIELD_COLORS.get(status_text)
+            if role == Qt.ForegroundRole:
+                fg_hex = style[0] if style is not None else "#616161"
+                return QBrush(QColor(fg_hex))
+            if role == Qt.BackgroundRole:
+                return QBrush(QColor(style[1])) if style is not None else None
+            if role == Qt.FontRole:
+                if style is not None and style[2]:
+                    font = QFont()
+                    font.setBold(True)
+                    return font
+                return None
+
         if role != Qt.DisplayRole:
             return None
 
-        value = self._df.iat[index.row(), index.column()]
         if pd.isna(value):
-            return ""
-        col_name = self._df.columns[index.column()]
+            return "--"
+
+        if col_name in _INTEGER_COLUMNS:
+            try:
+                num = float(value)
+                if math.isfinite(num):
+                    return f"{int(round(num))}"
+            except (ValueError, TypeError):
+                pass
+            return str(value)
+
+        if col_name in _TWO_DECIMAL_COLUMNS:
+            try:
+                num = float(value)
+                if math.isfinite(num):
+                    return f"{num:.2f}"
+            except (ValueError, TypeError):
+                pass
+            return str(value)
+
         if index.column() >= 3:
             try:
-                return f"{float(value):.1f}"
+                num = float(value)
+                if math.isfinite(num):
+                    return f"{num:.1f}"
             except (ValueError, TypeError):
                 pass
         return str(value)

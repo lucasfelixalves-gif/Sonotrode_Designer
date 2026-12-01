@@ -1,29 +1,80 @@
 """Parse CalculiX modal outputs and build summary metrics.
 
-This module extracts YMIN/YMAX node sets from mesh INP files, reads modal
-Y-displacements from CCX DAT files, selects the longitudinal mode, and computes
-summary metrics for UI and report export workflows.
+This module extracts YMIN/YMAX/GAUGE_VOL node sets from mesh INP files, reads
+modal Y-displacements from CCX DAT files, parses modal stress/displacement
+blocks from CCX FRD files, selects the longitudinal mode, and computes summary
+metrics for UI and report export workflows.
 """
 
 import math
+import os
 import re
 import statistics
-from typing import Dict, Iterable, Set, Tuple
+from typing import Any, Dict, Iterable, Optional, Set, Tuple
+
+import numpy as np
 
 
-SUMMARY_COLUMNS = [
+DEFAULT_SPECIMEN_TYPE = "Longitudinal Specimen"
+
+COMMON_BASE_COLUMNS = [
     "Model_name",
     "Number_of_nodes",
     "Mode_Index",
     "Frequency_Hz",
-    "YMAX_Mean_µm",
-    "YMIN_Mean_µm",
-    "Gain_Ratio",
-    "Tip_Std_µm",
-    "Base_Std_µm",
 ]
 
-_FLOAT_RE = r"[+-]?(?:\d+\.?\d*|\d*\.\d+)(?:[Ee][+-]?\d+)?"
+SPECIMEN_SUMMARY_COLUMNS: Dict[str, list[str]] = {
+    "Longitudinal Specimen": COMMON_BASE_COLUMNS + [
+        "Base_Disp_µm",
+        "Tip_Disp_µm",
+        "Displacement_Ratio",
+        "Max_Stress [MPa]",
+        "Stress_Gain [MPa/µm]",
+        "Yield_Status",
+    ],
+    "Disc Specimen (Biaxial)": COMMON_BASE_COLUMNS + [
+        "Base_Disp_µm",
+        "Center_Disp_Z_µm",
+        "Max_Stress [MPa]",
+        "Stress_Gain [MPa/µm]",
+        "Yield_Status",
+    ],
+    "Flat/Thin-Walled Specimen": COMMON_BASE_COLUMNS + [
+        "Base_Disp_µm",
+        "Max_Stress [MPa]",
+        "Stress_Gain [MPa/µm]",
+        "Yield_Status",
+    ],
+}
+
+SUMMARY_COLUMNS = list(SPECIMEN_SUMMARY_COLUMNS[DEFAULT_SPECIMEN_TYPE])
+
+ALL_SIMULATION_COLUMNS = list(
+    dict.fromkeys(
+        col
+        for cols in SPECIMEN_SUMMARY_COLUMNS.values()
+        for col in cols
+    )
+)
+
+NUMERIC_SUMMARY_COLUMNS = {
+    "Number_of_nodes",
+    "Mode_Index",
+    "Frequency_Hz",
+    "Base_Disp_µm",
+    "Tip_Disp_µm",
+    "Displacement_Ratio",
+    "Center_Disp_Z_µm",
+    "Max_Stress [MPa]",
+    "Stress_Gain [MPa/µm]",
+}
+
+_FLOAT_RE = r"[+-]?(?:\d+\.?\d*|\d*\.\d+)(?:[EeDd][+-]?\d+)?"
+_FRD_SCI_FLOAT_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\d*\.\d+)(?:[EeDd][+-]?\d+)?")
+_FRD_100C_HEADER_FLOAT_RE = re.compile(r"[+-]?\d+\.\d+(?:[EeDd][+-]?\d+)?")
+_FRD_FORTRAN_3EXP_RE = re.compile(r"(?<=\d)([+-]\d{3})$")
+_FRD_PMODE_RE = re.compile(r"1PMODE\s+(-?\d+)")
 _FREQ_ROW_RE = re.compile(
     rf"^\s*(\d+)\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s+({_FLOAT_RE})\s*$"
 )
@@ -35,6 +86,16 @@ _DISP_SET_RE = re.compile(
     r"displacements\s*\(vx,vy,vz\)\s*for\s*set\s+([A-Za-z0-9_]+)",
     re.IGNORECASE,
 )
+
+
+def get_summary_columns(specimen_type: str = DEFAULT_SPECIMEN_TYPE) -> list[str]:
+    """Return canonical summary column names for the given specimen type."""
+    return list(
+        SPECIMEN_SUMMARY_COLUMNS.get(
+            specimen_type,
+            SPECIMEN_SUMMARY_COLUMNS[DEFAULT_SPECIMEN_TYPE],
+        )
+    )
 
 
 def _safe_float(value, default=0.0):
@@ -347,18 +408,496 @@ def select_longitudinal_mode(
     return selected
 
 
-def build_summary_row(model_name, node_count, mode_frequencies, metrics):
-    """Build one row matching the Results_Summary.xlsx schema."""
-    mode_idx = int(metrics["mode_index"])
+def parse_inp_node_set(inp_path: str, set_name: str = "GAUGE_VOL_NODES") -> Set[int]:
+    """Extract 1-based node IDs for ``set_name`` from an Abaqus/CalculiX .inp file.
+
+    Supports explicit and ``GENERATE`` ``*NSET`` blocks. When ``set_name`` is
+    ``GAUGE_VOL_NODES`` and no explicit node set is present, falls back to
+    collecting constituent nodes from ``*ELSET, ELSET=GAUGE_VOL`` + ``*ELEMENT``.
+    """
+    if not inp_path or not os.path.isfile(inp_path):
+        return set()
+
+    target = str(set_name or "").strip().upper()
+    if not target:
+        return set()
+
+    fallback_elset_target = "GAUGE_VOL" if target == "GAUGE_VOL_NODES" else None
+    nset_ids: Set[int] = set()
+    elset_ids: Set[int] = set()
+    element_conn: Dict[int, list[int]] = {}
+
+    section = None
+    active_set_target = None
+    active_generate = False
+    pending_eid: Optional[int] = None
+
+    with open(inp_path, "r", encoding="utf-8", errors="ignore") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("**"):
+                continue
+
+            if line.startswith("*"):
+                upper = line.upper()
+                section = None
+                active_set_target = None
+                active_generate = False
+                pending_eid = None
+
+                if upper.startswith("*ELEMENT"):
+                    section = "ELEMENT"
+                elif upper.startswith("*NSET"):
+                    match = re.search(r"\bNSET\s*=\s*([^,\s]+)", upper)
+                    if match and match.group(1).strip().upper() == target:
+                        section = "NSET"
+                        active_set_target = nset_ids
+                        active_generate = "GENERATE" in upper
+                elif fallback_elset_target and upper.startswith("*ELSET"):
+                    match = re.search(r"\bELSET\s*=\s*([^,\s]+)", upper)
+                    if match and match.group(1).strip().upper() == fallback_elset_target:
+                        section = "ELSET"
+                        active_set_target = elset_ids
+                        active_generate = "GENERATE" in upper
+                continue
+
+            if section == "ELEMENT":
+                ends_with_comma = line.endswith(",")
+                tokens = [tok.strip() for tok in line.split(",") if tok.strip()]
+                if not tokens:
+                    continue
+                if pending_eid is None:
+                    try:
+                        eid = int(tokens[0])
+                    except ValueError:
+                        continue
+                    node_tokens = tokens[1:]
+                    conn = element_conn.setdefault(eid, [])
+                else:
+                    eid = pending_eid
+                    node_tokens = tokens
+                    conn = element_conn.setdefault(eid, [])
+                for tok in node_tokens:
+                    try:
+                        conn.append(int(tok))
+                    except ValueError:
+                        continue
+                pending_eid = eid if ends_with_comma else None
+                continue
+
+            if active_set_target is None:
+                continue
+
+            numbers: list[int] = []
+            for tok in line.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                try:
+                    numbers.append(int(tok))
+                except ValueError:
+                    continue
+
+            if active_generate:
+                for idx in range(0, len(numbers), 3):
+                    chunk = numbers[idx: idx + 3]
+                    if len(chunk) != 3:
+                        continue
+                    start, end, step = chunk
+                    if step == 0:
+                        continue
+                    stop = end + (1 if step > 0 else -1)
+                    active_set_target.update(range(start, stop, step))
+            else:
+                active_set_target.update(numbers)
+
+    if nset_ids:
+        return nset_ids
+
+    if fallback_elset_target and elset_ids:
+        collected: Set[int] = set()
+        for eid in elset_ids:
+            collected.update(element_conn.get(eid, ()))
+        return collected
+
+    return set()
+
+
+def _parse_frd_float(token: str) -> float:
+    cleaned = token.strip().replace("D", "E").replace("d", "E")
+    if not cleaned:
+        raise ValueError("Empty FRD float token")
+    cleaned = _FRD_FORTRAN_3EXP_RE.sub(r"E\1", cleaned)
+    return float(cleaned)
+
+
+def _extract_100c_step_index(line: str) -> Optional[int]:
+    float_match = _FRD_100C_HEADER_FLOAT_RE.search(line)
+    if not float_match:
+        return None
+    tail_ints = re.findall(r"-?\d+", line[float_match.end():])
+    if len(tail_ints) >= 3:
+        try:
+            return int(tail_ints[-2])
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_frd_nodal_block(
+    frd_path: str,
+    mode_index: int,
+    dataset_name: str,
+    expected_components: int,
+    canonical_components: Optional[Tuple[str, ...]] = None,
+    node_ids: Optional[Set[int]] = None,
+) -> Dict[int, np.ndarray]:
+    """Parse one nodal dataset block (e.g. STRESS or DISP) for ``mode_index``."""
+    if not frd_path or not os.path.isfile(frd_path):
+        return {}
+
+    target_mode = int(mode_index)
+    target_dataset = str(dataset_name).strip().upper()
+    pending_pmode: Optional[int] = None
+    active_header_mode: Optional[int] = None
+    block_counter = 0
+    seen_modes: Set[int] = set()
+    in_target_block = False
+    component_names: list[str] = []
+    reorder_indices: Optional[list[int]] = None
+    result: Dict[int, np.ndarray] = {}
+
+    with open(frd_path, "r", encoding="utf-8", errors="ignore") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            pmode_match = _FRD_PMODE_RE.search(line)
+            if pmode_match:
+                try:
+                    pending_pmode = int(pmode_match.group(1))
+                except ValueError:
+                    pending_pmode = None
+                continue
+
+            stripped = line.strip()
+            if not stripped:
+                continue
+
+            if stripped.startswith("100C"):
+                if pending_pmode is not None:
+                    active_header_mode = pending_pmode
+                    pending_pmode = None
+                else:
+                    active_header_mode = _extract_100c_step_index(line)
+                continue
+
+            if stripped.startswith("-4"):
+                tokens = stripped.split()
+                ds_token = tokens[1].upper() if len(tokens) >= 2 else ""
+                if ds_token == target_dataset:
+                    block_counter += 1
+                    if active_header_mode is not None and active_header_mode not in seen_modes:
+                        block_mode = active_header_mode
+                    else:
+                        block_mode = block_counter
+                    seen_modes.add(block_mode)
+                    in_target_block = (block_mode == target_mode)
+                    component_names = []
+                    reorder_indices = None
+                else:
+                    in_target_block = False
+                continue
+
+            if not in_target_block:
+                continue
+
+            if stripped.startswith("-5"):
+                tokens = stripped.split()
+                if len(tokens) >= 2 and len(component_names) < expected_components:
+                    component_names.append(tokens[1].upper())
+                    if (
+                        canonical_components is not None
+                        and len(component_names) == expected_components
+                        and all(comp in component_names for comp in canonical_components)
+                    ):
+                        reorder_indices = [component_names.index(comp) for comp in canonical_components]
+                continue
+
+            if stripped.startswith("-3") or stripped.startswith("9999"):
+                break
+
+            if not (line.startswith(" -1") or stripped.startswith("-1")):
+                continue
+
+            marker_idx = line.find("-1")
+            nid_slice = line[marker_idx + 2: marker_idx + 12].strip()
+            payload_start = marker_idx + 12
+            if not nid_slice:
+                continue
+            try:
+                nid = int(nid_slice)
+            except ValueError:
+                continue
+
+            if node_ids is not None and nid not in node_ids:
+                continue
+
+            values: Optional[list[float]] = None
+            if len(line) >= payload_start + 12 * expected_components:
+                try:
+                    values = [
+                        _parse_frd_float(line[payload_start + 12 * i: payload_start + 12 * (i + 1)])
+                        for i in range(expected_components)
+                    ]
+                except ValueError:
+                    values = None
+
+            if values is None:
+                matches = _FRD_SCI_FLOAT_RE.findall(line[payload_start:])
+                if len(matches) >= expected_components:
+                    try:
+                        values = [_parse_frd_float(tok) for tok in matches[:expected_components]]
+                    except ValueError:
+                        values = None
+
+            if values is None:
+                continue
+
+            if reorder_indices is not None:
+                values = [values[idx] for idx in reorder_indices]
+
+            result[nid] = np.array(values, dtype=float)
+
+    return result
+
+
+def parse_frd_stress_for_mode(
+    frd_path: str,
+    mode_index: int,
+    node_ids: Optional[Set[int]] = None,
+) -> Dict[int, np.ndarray]:
+    """Parse modal nodal stress tensors [sxx, syy, szz, sxy, syz, szx] from a .frd file."""
+    return _parse_frd_nodal_block(
+        frd_path=frd_path,
+        mode_index=mode_index,
+        dataset_name="STRESS",
+        expected_components=6,
+        canonical_components=("SXX", "SYY", "SZZ", "SXY", "SYZ", "SZX"),
+        node_ids=node_ids,
+    )
+
+
+def parse_frd_displacements_for_mode(
+    frd_path: str,
+    mode_index: int,
+    node_ids: Optional[Set[int]] = None,
+) -> Dict[int, np.ndarray]:
+    """Parse modal nodal displacements [ux, uy, uz] from a .frd file."""
+    return _parse_frd_nodal_block(
+        frd_path=frd_path,
+        mode_index=mode_index,
+        dataset_name="DISP",
+        expected_components=3,
+        canonical_components=("D1", "D2", "D3"),
+        node_ids=node_ids,
+    )
+
+
+def _as_stress_nx6(stress_nx6: np.ndarray) -> np.ndarray:
+    arr = np.asarray(stress_nx6, dtype=float)
+    if arr.size == 0:
+        return np.empty((0, 6), dtype=float)
+    if arr.ndim == 1:
+        if arr.shape[0] != 6:
+            raise ValueError(f"Expected 6 stress components, got shape {arr.shape}.")
+        return arr.reshape(1, 6)
+    if arr.ndim != 2 or arr.shape[1] != 6:
+        raise ValueError(f"Expected stress array of shape (N, 6), got {arr.shape}.")
+    return arr
+
+
+def compute_von_mises(stress_nx6: np.ndarray) -> np.ndarray:
+    """Compute vectorized Von Mises equivalent stress from (N, 6) Cauchy components."""
+    arr = _as_stress_nx6(stress_nx6)
+    if arr.shape[0] == 0:
+        return np.empty((0,), dtype=float)
+
+    sxx = arr[:, 0]
+    syy = arr[:, 1]
+    szz = arr[:, 2]
+    sxy = arr[:, 3]
+    syz = arr[:, 4]
+    szx = arr[:, 5]
+
+    vm_sq = 0.5 * (
+        (sxx - syy) ** 2
+        + (syy - szz) ** 2
+        + (szz - sxx) ** 2
+        + 6.0 * (sxy ** 2 + syz ** 2 + szx ** 2)
+    )
+    return np.sqrt(np.maximum(0.0, vm_sq))
+
+
+def compute_max_principal_stress(stress_nx6: np.ndarray) -> np.ndarray:
+    """Compute vectorized Maximum Principal Stress from (N, 6) Cauchy components."""
+    arr = _as_stress_nx6(stress_nx6)
+    if arr.shape[0] == 0:
+        return np.empty((0,), dtype=float)
+
+    tensors = np.zeros((arr.shape[0], 3, 3), dtype=float)
+    tensors[:, 0, 0] = arr[:, 0]
+    tensors[:, 1, 1] = arr[:, 1]
+    tensors[:, 2, 2] = arr[:, 2]
+    tensors[:, 0, 1] = tensors[:, 1, 0] = arr[:, 3]
+    tensors[:, 1, 2] = tensors[:, 2, 1] = arr[:, 4]
+    tensors[:, 0, 2] = tensors[:, 2, 0] = arr[:, 5]
+    eigvals = np.linalg.eigvalsh(tensors)
+    return eigvals[:, -1]
+
+
+def evaluate_yield_status(max_stress_mpa: float, yield_strength_mpa: float) -> str:
+    """Return 'Pass', 'Fail', or 'N/A' comparing Max_Stress [MPa] to yield_strength [MPa]."""
+    try:
+        max_stress = float(max_stress_mpa)
+        yield_strength = float(yield_strength_mpa)
+    except (TypeError, ValueError):
+        return "N/A"
+
+    if not math.isfinite(max_stress) or not math.isfinite(yield_strength) or yield_strength <= 0.0:
+        return "N/A"
+    return "Pass" if max_stress < yield_strength else "Fail"
+
+
+def compute_gauge_stress_metrics(
+    stress_nx6: np.ndarray,
+    base_disp_mm: float,
+    input_amplitude_um: float,
+    yield_strength_mpa: float,
+) -> Dict[str, Any]:
+    """Compute Stress_Gain [MPa/µm], Max_Stress [MPa], and Yield_Status for gauge nodes."""
+    na_result = {
+        "Stress_Gain [MPa/µm]": math.nan,
+        "Max_Stress [MPa]": math.nan,
+        "Yield_Status": "N/A",
+    }
+
+    arr = _as_stress_nx6(stress_nx6)
+    if arr.shape[0] == 0:
+        return na_result
+
+    try:
+        u_base_um = abs(float(base_disp_mm)) * 1000.0
+        amp_um = abs(float(input_amplitude_um))
+    except (TypeError, ValueError):
+        return na_result
+
+    if not math.isfinite(u_base_um) or not math.isfinite(amp_um) or u_base_um < 1e-12:
+        return na_result
+
+    vm = compute_von_mises(arr)
+    if vm.size == 0 or not np.all(np.isfinite(vm)):
+        return na_result
+
+    stress_gain = float(np.mean(vm)) / u_base_um
+    alpha = amp_um / u_base_um
+    max_stress = alpha * float(np.max(vm))
+    yield_status = evaluate_yield_status(max_stress, yield_strength_mpa)
+
     return {
+        "Stress_Gain [MPa/µm]": stress_gain,
+        "Max_Stress [MPa]": max_stress,
+        "Yield_Status": yield_status,
+    }
+
+
+def extract_raw_base_disp_mm(
+    mode_displacements,
+    mode_index: int,
+    base_set: str = "YMIN",
+) -> float:
+    """Return |mean(u_y)| in native solver units (mm) for ``mode_index`` on ``base_set``."""
+    if not mode_displacements:
+        return math.nan
+    set_data = mode_displacements.get(int(mode_index)) or {}
+    base_raw = set_data.get(base_set, [])
+    if not base_raw:
+        return math.nan
+    y_vals = [float(v[1]) for v in base_raw if hasattr(v, "__getitem__") and len(v) >= 2]
+    if not y_vals:
+        return math.nan
+    return abs(statistics.fmean(y_vals))
+
+
+def build_summary_row(
+    model_name,
+    node_count,
+    mode_frequencies,
+    metrics,
+    specimen_type: str = DEFAULT_SPECIMEN_TYPE,
+    input_amplitude_um: float = 20.0,
+    yield_strength_mpa: float = 300.0,
+    mesh_inp_path: Optional[str] = None,
+    frd_path: Optional[str] = None,
+    raw_base_disp_mm: Optional[float] = None,
+    mode_displacements=None,
+):
+    """Build one canonical summary row including modal displacement and gauge stress metrics."""
+    mode_idx = int(metrics["mode_index"])
+    ymin_val = _safe_float(metrics.get("ymin_mean"), math.nan)
+    ymax_val = _safe_float(metrics.get("ymax_mean"), math.nan)
+    base_disp_um = abs(ymin_val) if math.isfinite(ymin_val) else math.nan
+    tip_disp_um = abs(ymax_val) if math.isfinite(ymax_val) else math.nan
+    disp_ratio = _safe_float(metrics.get("gain_ratio"), math.nan)
+
+    base_mm = (
+        abs(float(raw_base_disp_mm))
+        if raw_base_disp_mm is not None and math.isfinite(float(raw_base_disp_mm))
+        else extract_raw_base_disp_mm(mode_displacements, mode_idx)
+    )
+
+    stress_metrics = {
+        "Stress_Gain [MPa/µm]": math.nan,
+        "Max_Stress [MPa]": math.nan,
+        "Yield_Status": "N/A",
+    }
+    center_disp_z_um = math.nan
+
+    if (
+        mesh_inp_path
+        and frd_path
+        and os.path.isfile(mesh_inp_path)
+        and os.path.isfile(frd_path)
+    ):
+        gauge_nodes = parse_inp_node_set(mesh_inp_path, set_name="GAUGE_VOL_NODES")
+        if gauge_nodes and math.isfinite(base_mm) and (base_mm * 1000.0) >= 1e-12:
+            stress_map = parse_frd_stress_for_mode(frd_path, mode_idx, node_ids=gauge_nodes)
+            if stress_map:
+                stress_arr = np.vstack(list(stress_map.values()))
+                stress_metrics = compute_gauge_stress_metrics(
+                    stress_nx6=stress_arr,
+                    base_disp_mm=base_mm,
+                    input_amplitude_um=input_amplitude_um,
+                    yield_strength_mpa=yield_strength_mpa,
+                )
+
+            disp_map = parse_frd_displacements_for_mode(frd_path, mode_idx, node_ids=gauge_nodes)
+            if disp_map:
+                disp_arr = np.vstack(list(disp_map.values()))
+                alpha = abs(float(input_amplitude_um)) / (base_mm * 1000.0)
+                center_disp_z_um = alpha * float(np.mean(np.abs(disp_arr[:, 2]))) * 1000.0
+
+    row = {
         "Model_name": model_name,
         "Number_of_nodes": int(node_count),
         "Mode_Index": mode_idx,
         "Frequency_Hz": _safe_float(mode_frequencies.get(mode_idx, math.nan), math.nan),
-        "YMAX_Mean_µm": _safe_float(metrics["ymax_mean"], math.nan),
-        "YMIN_Mean_µm": _safe_float(metrics["ymin_mean"], math.nan),
-        "Gain_Ratio": _safe_float(metrics["gain_ratio"], math.nan),
-        "Tip_Std_µm": _safe_float(metrics["tip_std"], math.nan),
-        "Base_Std_µm": _safe_float(metrics["base_std"], math.nan),
+        "Base_Disp_µm": base_disp_um,
+        "Tip_Disp_µm": tip_disp_um,
+        "Displacement_Ratio": disp_ratio,
+        "Center_Disp_Z_µm": center_disp_z_um,
+        "Max_Stress [MPa]": stress_metrics["Max_Stress [MPa]"],
+        "Stress_Gain [MPa/µm]": stress_metrics["Stress_Gain [MPa/µm]"],
+        "Yield_Status": stress_metrics["Yield_Status"],
+        "_Specimen_Type": specimen_type,
         "_Ranked_Metrics": metrics.get("_all_ranked_modes", []),
     }
+    return row

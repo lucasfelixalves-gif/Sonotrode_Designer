@@ -2,6 +2,7 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QCursor, QTextCursor
@@ -15,8 +16,12 @@ try:
     from scripts.analytics_service import load_geometry_parameters
     from scripts.analytics_table_model import DataFrameTableModel
     from scripts.ccx_results_parser import (
+        ALL_SIMULATION_COLUMNS,
+        NUMERIC_SUMMARY_COLUMNS,
         SUMMARY_COLUMNS,
         build_summary_row,
+        evaluate_yield_status,
+        get_summary_columns,
         parse_dat_modal_results,
         parse_mesh_node_sets,
         select_longitudinal_mode,
@@ -27,8 +32,12 @@ except ModuleNotFoundError:
     from analytics_service import load_geometry_parameters
     from analytics_table_model import DataFrameTableModel
     from ccx_results_parser import (
+        ALL_SIMULATION_COLUMNS,
+        NUMERIC_SUMMARY_COLUMNS,
         SUMMARY_COLUMNS,
         build_summary_row,
+        evaluate_yield_status,
+        get_summary_columns,
         parse_dat_modal_results,
         parse_mesh_node_sets,
         select_longitudinal_mode,
@@ -43,15 +52,29 @@ class AnalyticsController(BaseController):
     CORE_TABLE_COLUMNS = [
         "Model_name",
         "Status",
-        "Number_of_nodes",
-        "Mode_Index",
-        "Frequency_Hz",
-        "YMAX_Mean_µm",
-        "YMIN_Mean_µm",
-        "Gain_Ratio",
-        "Tip_Std_µm",
-        "Base_Std_µm",
+        *[column for column in SUMMARY_COLUMNS if column != "Model_name"],
     ]
+
+    def _get_active_table_columns(self):
+        summary_cols = get_summary_columns(self.session.specimen_type)
+        return [
+            "Model_name",
+            "Status",
+            *[column for column in summary_cols if column != "Model_name"],
+        ]
+
+    def _resolve_mesh_inp_path(self, mesh_dir: Path, model_name: str):
+        primary_mesh = mesh_dir / f"{model_name}_mesh.inp"
+        fallback_mesh = mesh_dir / f"{model_name}_mesh_fallback_o1.inp"
+        if primary_mesh.is_file() and fallback_mesh.is_file():
+            if fallback_mesh.stat().st_mtime > primary_mesh.stat().st_mtime:
+                return fallback_mesh
+            return primary_mesh
+        if primary_mesh.is_file():
+            return primary_mesh
+        if fallback_mesh.is_file():
+            return fallback_mesh
+        return None
 
     def _disconnect_plot_hover(self):
         hover_cid = getattr(self, "_plot_hover_cid", None)
@@ -249,18 +272,24 @@ class AnalyticsController(BaseController):
         if self.session.df_material is not None and not self.session.df_material.empty and "Model_name" in self.session.df_material.columns:
             material_columns = [column for column in self.session.df_material.columns if column != "Model_name"]
 
-        ordered_columns = [column for column in self.CORE_TABLE_COLUMNS if column in merged.columns]
+        ordered_columns = [column for column in self._get_active_table_columns() if column in merged.columns]
+        excluded_sim_columns = set(ALL_SIMULATION_COLUMNS) | {"Status"}
 
         if model_count <= 1:
             varying_columns = [
                 column for column in merged.columns
-                if column not in ordered_columns and (include_material_columns or column not in material_columns)
+                if column not in ordered_columns
+                and column not in excluded_sim_columns
+                and not str(column).startswith("_")
+                and (include_material_columns or column not in material_columns)
             ]
         else:
             varying_columns = [
                 column
                 for column in merged.columns
                 if column not in ordered_columns
+                and column not in excluded_sim_columns
+                and not str(column).startswith("_")
                 and (include_material_columns or column not in material_columns)
                 and merged[column].nunique(dropna=True) > 1
             ]
@@ -277,7 +306,7 @@ class AnalyticsController(BaseController):
         if ui_df is not None and not ui_df.empty:
             ordered_columns.extend([column for column in ui_df.columns if column in merged.columns])
         else:
-            ordered_columns.extend([column for column in self.CORE_TABLE_COLUMNS if column in merged.columns])
+            ordered_columns.extend([column for column in self._get_active_table_columns() if column in merged.columns])
 
         geometry_columns = []
         try:
@@ -307,7 +336,7 @@ class AnalyticsController(BaseController):
         return merged.loc[:, [column for column in ordered_columns if column in merged.columns]].copy()
 
     def _build_results_rows_from_disk(self):
-        table_columns = ["Model_name", "Status", *[column for column in SUMMARY_COLUMNS if column != "Model_name"]]
+        table_columns = ["Model_name", "Status", *[column for column in ALL_SIMULATION_COLUMNS if column != "Model_name"]]
         if not self.session.project_dir:
             return pd.DataFrame(columns=table_columns)
 
@@ -316,19 +345,27 @@ class AnalyticsController(BaseController):
         rows = []
 
         for model_name in self._find_step_models():
-            mesh_inp_path = mesh_dir / f"{model_name}_mesh.inp"
+            mesh_inp_path = self._resolve_mesh_inp_path(mesh_dir, model_name)
             dat_path = results_dir / f"{model_name}.dat"
             frd_path = results_dir / f"{model_name}.frd"
 
-            has_mesh = mesh_inp_path.is_file()
+            has_mesh = mesh_inp_path is not None and mesh_inp_path.is_file()
             has_solved_result = frd_path.is_file()
             status = "Solved" if has_mesh and has_solved_result else "Meshed" if has_mesh else "Pending"
 
             row = {
                 "Model_name": model_name,
                 "Status": status,
-                **{column: "--" for column in SUMMARY_COLUMNS if column != "Model_name"},
             }
+            for column in ALL_SIMULATION_COLUMNS:
+                if column == "Model_name":
+                    continue
+                if column in NUMERIC_SUMMARY_COLUMNS:
+                    row[column] = np.nan
+                elif column == "Yield_Status":
+                    row[column] = "N/A"
+                else:
+                    row[column] = "--"
 
             if has_mesh:
                 try:
@@ -346,13 +383,30 @@ class AnalyticsController(BaseController):
                         input_amplitude=self.session.input_amplitude,
                     )
                     if metrics is not None:
-                        row.update(build_summary_row(model_name, node_count, mode_frequencies, metrics))
+                        row.update(
+                            build_summary_row(
+                                model_name,
+                                node_count,
+                                mode_frequencies,
+                                metrics,
+                                specimen_type=self.session.specimen_type,
+                                input_amplitude_um=self.session.input_amplitude,
+                                yield_strength_mpa=self.session.yield_strength,
+                                mesh_inp_path=str(mesh_inp_path),
+                                frd_path=str(frd_path),
+                                mode_displacements=mode_displacements,
+                            )
+                        )
                 except Exception as exc:  # noqa: BLE001
                     print(f"[WARNING] Could not parse solver metrics for {model_name}: {exc}")
 
             rows.append(row)
 
-        return pd.DataFrame(rows, columns=table_columns)
+        df_rows = pd.DataFrame(rows, columns=table_columns)
+        for column in NUMERIC_SUMMARY_COLUMNS:
+            if column in df_rows.columns:
+                df_rows[column] = pd.to_numeric(df_rows[column], errors="coerce")
+        return df_rows
 
     def _merge_job_table_sources(self, results_df):
         return self._build_full_merged_dataframe(results_df)
@@ -363,12 +417,101 @@ class AnalyticsController(BaseController):
             return numeric_columns
 
         for column in dataframe.columns:
-            if column in {"Model_name", "Status"}:
+            if column in {"Model_name", "Status", "Yield_Status"}:
                 continue
             numeric_series = pd.to_numeric(dataframe[column], errors="coerce")
             if numeric_series.notna().any():
                 numeric_columns.append(column)
         return numeric_columns
+
+    def _sync_plot_combos(self, dataframe, preserve_selection: bool = False):
+        if not (hasattr(self.ui, "combo_x") and hasattr(self.ui, "combo_y") and hasattr(self.ui, "combo_z")):
+            return
+
+        prev_x = self.ui.combo_x.currentText() if preserve_selection else ""
+        prev_y = self.ui.combo_y.currentText() if preserve_selection else ""
+        prev_z = self.ui.combo_z.currentText() if preserve_selection else ""
+
+        numeric_columns = self._numeric_columns_for_plotting(dataframe)
+
+        self.ui.combo_x.blockSignals(True)
+        self.ui.combo_y.blockSignals(True)
+        self.ui.combo_z.blockSignals(True)
+        self.ui.combo_x.clear()
+        self.ui.combo_y.clear()
+        self.ui.combo_z.clear()
+        self.ui.combo_x.addItems(numeric_columns)
+        self.ui.combo_y.addItems(numeric_columns)
+        self.ui.combo_z.addItem("--- None (2D) ---")
+        self.ui.combo_z.addItems(numeric_columns)
+
+        if preserve_selection and prev_x in numeric_columns:
+            self.ui.combo_x.setCurrentText(prev_x)
+        elif numeric_columns:
+            self.ui.combo_x.setCurrentIndex(0)
+
+        if preserve_selection and prev_y in numeric_columns:
+            self.ui.combo_y.setCurrentText(prev_y)
+        elif len(numeric_columns) >= 2:
+            self.ui.combo_y.setCurrentIndex(1)
+        elif numeric_columns:
+            self.ui.combo_y.setCurrentIndex(0)
+
+        if preserve_selection and (prev_z == "--- None (2D) ---" or prev_z in numeric_columns):
+            self.ui.combo_z.setCurrentText(prev_z)
+        else:
+            self.ui.combo_z.setCurrentIndex(0)
+
+        self.ui.combo_x.blockSignals(False)
+        self.ui.combo_y.blockSignals(False)
+        self.ui.combo_z.blockSignals(False)
+
+    def refresh_view_for_session_parameters(self):
+        """Re-evaluate Yield_Status and specimen-specific columns without re-reading disk."""
+        if self.session.df_merged is None or self.session.df_merged.empty:
+            return None
+
+        for frame in (self.session.df_results, self.session.df_merged):
+            if frame is None or frame.empty:
+                continue
+            if "Max_Stress [MPa]" not in frame.columns or "Yield_Status" not in frame.columns:
+                continue
+            for idx in frame.index:
+                status_val = str(frame.at[idx, "Status"]).strip() if "Status" in frame.columns else ""
+                if status_val == "Solved":
+                    frame.at[idx, "Yield_Status"] = evaluate_yield_status(
+                        frame.at[idx, "Max_Stress [MPa]"],
+                        self.session.yield_strength,
+                    )
+                else:
+                    frame.at[idx, "Yield_Status"] = "N/A"
+
+        self.session.job_table_df = self._build_ui_table_dataframe(self.session.df_merged)
+
+        if self.session.table_model is None:
+            self.session.table_model = DataFrameTableModel(self.session.job_table_df)
+            if hasattr(self.ui, "table_results"):
+                self.ui.table_results.setModel(self.session.table_model)
+                self._connect_table_selection_signal()
+        else:
+            self.session.table_model.set_dataframe(self.session.job_table_df)
+
+        self._sync_plot_combos(self.session.job_table_df, preserve_selection=True)
+        self.update_plot()
+        return self.session.job_table_df
+
+    def _on_main_tab_changed(self, index: int):
+        tab_widget = None
+        if hasattr(self.ui, "TAB"):
+            tab_widget = self.ui.TAB
+        elif hasattr(self.ui, "tabWidget"):
+            tab_widget = self.ui.tabWidget
+        if tab_widget is None:
+            return
+
+        tab_title = str(tab_widget.tabText(index) or "").strip().lower()
+        if (tab_title == "analytics" or index == 1) and self.session.df_merged is not None and not self.session.df_merged.empty:
+            self.refresh_view_for_session_parameters()
 
     def _refresh_job_table_from_disk(self):
         self.session.current_model_name = None
@@ -407,30 +550,7 @@ class AnalyticsController(BaseController):
         if self.widgets.plotter_results is not None:
             self.widgets.plotter_results.clear()
 
-        numeric_columns = self._numeric_columns_for_plotting(self.session.job_table_df)
-        if hasattr(self.ui, "combo_x") and hasattr(self.ui, "combo_y") and hasattr(self.ui, "combo_z"):
-            self.ui.combo_x.blockSignals(True)
-            self.ui.combo_y.blockSignals(True)
-            self.ui.combo_z.blockSignals(True)
-            self.ui.combo_x.clear()
-            self.ui.combo_y.clear()
-            self.ui.combo_z.clear()
-            self.ui.combo_x.addItems(numeric_columns)
-            self.ui.combo_y.addItems(numeric_columns)
-            self.ui.combo_z.addItem("--- None (2D) ---")
-            self.ui.combo_z.addItems(numeric_columns)
-            self.ui.combo_x.blockSignals(False)
-            self.ui.combo_y.blockSignals(False)
-            self.ui.combo_z.blockSignals(False)
-
-            if len(numeric_columns) >= 2:
-                self.ui.combo_x.setCurrentIndex(0)
-                self.ui.combo_y.setCurrentIndex(1)
-            elif len(numeric_columns) == 1:
-                self.ui.combo_x.setCurrentIndex(0)
-                self.ui.combo_y.setCurrentIndex(0)
-            self.ui.combo_z.setCurrentIndex(0)
-
+        self._sync_plot_combos(self.session.job_table_df, preserve_selection=False)
         self.update_plot()
         return self.session.job_table_df
 
@@ -441,6 +561,11 @@ class AnalyticsController(BaseController):
             self.ui.combo_y.currentIndexChanged.connect(self.update_plot)
         if hasattr(self.ui, "combo_z"):
             self.ui.combo_z.currentIndexChanged.connect(self.update_plot)
+
+        if hasattr(self.ui, "TAB"):
+            self.ui.TAB.currentChanged.connect(self._on_main_tab_changed)
+        elif hasattr(self.ui, "tabWidget"):
+            self.ui.tabWidget.currentChanged.connect(self._on_main_tab_changed)
 
         if hasattr(self.ui, "table_results"):
             self.ui.table_results.setSelectionBehavior(QAbstractItemView.SelectRows)

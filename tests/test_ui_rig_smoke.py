@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import openpyxl
+import pandas as pd
 import pytest
 
 
@@ -72,7 +73,9 @@ def test_analytics_tab_table_plots_and_export(ui_harness, dialog_recorder, synth
     assert solved_rec["Status"] == "Solved"
     assert int(solved_rec["Mode_Index"]) == 1
     assert float(solved_rec["Frequency_Hz"]) == pytest.approx(20150.0, rel=1e-3)
-    assert float(solved_rec["Gain_Ratio"]) == pytest.approx(1.0, rel=1e-2)
+    assert float(solved_rec["Displacement_Ratio"]) == pytest.approx(1.0, rel=1e-2)
+    assert solved_rec["Yield_Status"] == "N/A"
+    assert pd.isna(solved_rec["Max_Stress [MPa]"])
     assert pending_rec["Status"] == "Pending"
 
     ui_harness.click("btn_select_all")
@@ -89,7 +92,7 @@ def test_analytics_tab_table_plots_and_export(ui_harness, dialog_recorder, synth
     ui_harness.set_combo("combo_z", "--- None (2D) ---")
     assert len(win.widgets.figure.axes) == 1
 
-    ui_harness.set_combo("combo_z", "Gain_Ratio")
+    ui_harness.set_combo("combo_z", "Displacement_Ratio")
     assert len(win.widgets.figure.axes) == 1
     assert win.widgets.figure.axes[0].name == "3d"
 

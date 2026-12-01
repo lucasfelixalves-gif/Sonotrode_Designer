@@ -301,10 +301,16 @@ class SetupController(BaseController):
     def _on_specimen_type_changed(self, text: str) -> None:
         self.session.specimen_type = text
         print(f"[SetupController] Specimen type updated to: {self.session.specimen_type}")
+        analytics = self.context.controllers.get("analytics") if hasattr(self.context, "controllers") else None
+        if analytics is not None and hasattr(analytics, "refresh_view_for_session_parameters"):
+            analytics.refresh_view_for_session_parameters()
 
     def _on_yield_strength_changed(self, value: float) -> None:
         self.session.yield_strength = float(value)
         print(f"[SetupController] Yield strength updated to: {self.session.yield_strength} MPa")
+        analytics = self.context.controllers.get("analytics") if hasattr(self.context, "controllers") else None
+        if analytics is not None and hasattr(analytics, "refresh_view_for_session_parameters"):
+            analytics.refresh_view_for_session_parameters()
 
     def _ensure_plotters(self):
         if self.widgets.plotter is None and hasattr(self.ui, "frame_setup_3D"):
@@ -632,6 +638,13 @@ class SetupController(BaseController):
         
         amplitude_value = self.ui.spin_input_amplitude.value()
         self.session.input_amplitude = float(amplitude_value)
+        analytics = self.context.controllers.get("analytics") if hasattr(self.context, "controllers") else None
+        if (
+            analytics is not None
+            and self.session.project_dir
+            and self.session.df_results is not None
+        ):
+            analytics.load_analytics_data()
         QMessageBox.information(
             self.main_window,
             "Amplitude Scaling Set",
