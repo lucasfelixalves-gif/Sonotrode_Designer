@@ -134,8 +134,11 @@ class SetupController(BaseController):
         self._remove_gauge_list_item()
         self._sync_specimen_controls_from_session()
         results_controller = self.context.controllers.get("results")
-        if results_controller is not None and hasattr(results_controller, "sync_active_scalar_from_session"):
-            results_controller.sync_active_scalar_from_session()
+        if results_controller is not None:
+            if hasattr(results_controller, "close_all_popups"):
+                results_controller.close_all_popups()
+            if hasattr(results_controller, "sync_active_scalar_from_session"):
+                results_controller.sync_active_scalar_from_session()
 
     def _enable_surface_picking(self) -> None:
         if self.widgets.plotter is None or getattr(self, "_preview_mesh", None) is None:
@@ -645,6 +648,9 @@ class SetupController(BaseController):
             and self.session.df_results is not None
         ):
             analytics.load_analytics_data()
+        results_controller = self.context.controllers.get("results") if hasattr(self.context, "controllers") else None
+        if results_controller is not None and hasattr(results_controller, "rescale_active_result_mesh"):
+            results_controller.rescale_active_result_mesh()
         QMessageBox.information(
             self.main_window,
             "Amplitude Scaling Set",

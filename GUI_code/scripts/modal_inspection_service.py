@@ -1,10 +1,40 @@
+import math
 import os
 import re
 import tempfile
+from typing import Optional
 
 import meshio
 import numpy as np
 import pyvista as pv
+
+try:
+    from scripts.ccx_results_parser import (
+        compute_max_principal_stress,
+        compute_von_mises,
+        parse_frd_stress_for_mode,
+        parse_mesh_node_sets,
+    )
+except ModuleNotFoundError:
+    from ccx_results_parser import (
+        compute_max_principal_stress,
+        compute_von_mises,
+        parse_frd_stress_for_mode,
+        parse_mesh_node_sets,
+    )
+
+
+SCALAR_DISP_MAG = "Displacement Magnitude (U)"
+SCALAR_DISP_Y = "Displacement Y (U2)"
+SCALAR_VON_MISES = "Von Mises Stress"
+SCALAR_MAX_PRINCIPAL = "Max Principal Stress"
+STRESS_SCALARS = {SCALAR_VON_MISES, SCALAR_MAX_PRINCIPAL}
+ALL_SCALARS = (
+    SCALAR_DISP_MAG,
+    SCALAR_DISP_Y,
+    SCALAR_VON_MISES,
+    SCALAR_MAX_PRINCIPAL,
+)
 
 
 _CACHE = {}
@@ -19,10 +49,31 @@ FRD_FLOAT_REGEX = re.compile(r"[-+]?\d*\.\d+(?:[EeDd][-+]?\d+)?")
 FRD_NUMBER_REGEX = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[EeDd][-+]?\d+)?")
 
 
+def _resolve_mesh_inp_path(project_dir, model_name):
+    mesh_dir = os.path.join(project_dir or "", "03_Meshes_INP")
+    model_name_str = str(model_name)
+    primary = os.path.join(mesh_dir, f"{model_name_str}_mesh.inp")
+    fallback = os.path.join(mesh_dir, f"{model_name_str}_mesh_fallback_o1.inp")
+    has_primary = os.path.isfile(primary)
+    has_fallback = os.path.isfile(fallback)
+    if has_primary and has_fallback:
+        try:
+            if os.path.getmtime(fallback) > os.path.getmtime(primary):
+                return fallback
+        except OSError:
+            pass
+        return primary
+    if has_primary:
+        return primary
+    if has_fallback:
+        return fallback
+    return primary
+
+
 def _cache_key(project_dir, model_name):
     project_dir_abs = os.path.abspath(project_dir or "")
     model_name_str = str(model_name)
-    inp_path = os.path.join(project_dir_abs, "03_Meshes_INP", f"{model_name_str}_mesh.inp")
+    inp_path = _resolve_mesh_inp_path(project_dir_abs, model_name_str)
     frd_path = os.path.join(project_dir_abs, "04_Results_CCX", f"{model_name_str}.frd")
 
     try:
@@ -35,7 +86,7 @@ def _cache_key(project_dir, model_name):
     except OSError:
         frd_mtime = 0
 
-    return (project_dir_abs, model_name_str, inp_mtime, frd_mtime)
+    return (project_dir_abs, model_name_str, inp_path, inp_mtime, frd_mtime)
 
 
 def _to_float(value):
@@ -61,7 +112,7 @@ def _get_or_create_model_cache(project_dir, model_name):
             "node_mapping": None,
             "modes_info": None,
             "frd_path": os.path.join(project_dir or "", "04_Results_CCX", f"{model_name}.frd"),
-            "inp_path": os.path.join(project_dir or "", "03_Meshes_INP", f"{model_name}_mesh.inp"),
+            "inp_path": _resolve_mesh_inp_path(project_dir or "", model_name),
         }
         _CACHE[key] = entry
     return entry
@@ -297,7 +348,80 @@ def _load_or_build_base_mesh(project_dir, model_name):
     return dataset, node_mapping
 
 
-def load_base_result_mesh(project_dir, model_name, mode_index):
+def has_stress_data(mesh) -> bool:
+    """Return True when ``mesh`` contains parsed nodal stress fields."""
+    if mesh is None:
+        return False
+    if hasattr(mesh, "field_data") and "HasStressData" in mesh.field_data:
+        try:
+            return bool(int(mesh.field_data["HasStressData"][0]))
+        except (TypeError, ValueError, IndexError):
+            pass
+    return hasattr(mesh, "point_data") and SCALAR_VON_MISES in mesh.point_data
+
+
+def apply_amplitude_scaling(dataset, input_amplitude_um: float = 1.0) -> bool:
+    """Scale displacement [µm] and stress [MPa] point-data fields onto ``dataset``."""
+    if dataset is None:
+        return False
+
+    vector_name = getattr(dataset, "active_vectors_name", None)
+    if not vector_name or vector_name not in dataset.point_data:
+        return False
+
+    vectors = np.asarray(dataset.point_data[vector_name], dtype=float)
+    raw_base_disp_mm = 0.0
+    if hasattr(dataset, "field_data") and "RawBaseDispMM" in dataset.field_data:
+        try:
+            raw_base_disp_mm = float(dataset.field_data["RawBaseDispMM"][0])
+        except (TypeError, ValueError, IndexError):
+            raw_base_disp_mm = 0.0
+
+    try:
+        amp_um = float(input_amplitude_um)
+    except (TypeError, ValueError):
+        amp_um = 0.0
+
+    u_base_um = abs(raw_base_disp_mm) * 1000.0
+    physically_scaled = (
+        math.isfinite(u_base_um)
+        and u_base_um >= 1e-12
+        and math.isfinite(amp_um)
+        and amp_um > 0.0
+    )
+
+    if physically_scaled:
+        alpha = amp_um / u_base_um
+        disp_scale = alpha * 1000.0
+        dataset.point_data[SCALAR_DISP_MAG] = np.linalg.norm(vectors, axis=1) * disp_scale
+        dataset.point_data[SCALAR_DISP_Y] = vectors[:, 1] * disp_scale
+        if "_Raw_Von_Mises_MPa" in dataset.point_data:
+            dataset.point_data[SCALAR_VON_MISES] = (
+                np.asarray(dataset.point_data["_Raw_Von_Mises_MPa"], dtype=float) * alpha
+            )
+        if "_Raw_Max_Principal_MPa" in dataset.point_data:
+            dataset.point_data[SCALAR_MAX_PRINCIPAL] = (
+                np.asarray(dataset.point_data["_Raw_Max_Principal_MPa"], dtype=float) * alpha
+            )
+        dataset.field_data["IsPhysicallyScaled"] = [1]
+    else:
+        dataset.point_data[SCALAR_DISP_MAG] = np.linalg.norm(vectors, axis=1)
+        dataset.point_data[SCALAR_DISP_Y] = vectors[:, 1].copy()
+        if "_Raw_Von_Mises_MPa" in dataset.point_data:
+            dataset.point_data[SCALAR_VON_MISES] = (
+                np.asarray(dataset.point_data["_Raw_Von_Mises_MPa"], dtype=float).copy()
+            )
+        if "_Raw_Max_Principal_MPa" in dataset.point_data:
+            dataset.point_data[SCALAR_MAX_PRINCIPAL] = (
+                np.asarray(dataset.point_data["_Raw_Max_Principal_MPa"], dtype=float).copy()
+            )
+        dataset.field_data["IsPhysicallyScaled"] = [0]
+
+    dataset.field_data["NominalAmplitudeUM"] = [amp_um]
+    return physically_scaled
+
+
+def load_base_result_mesh(project_dir, model_name, mode_index, input_amplitude_um: float = 1.0):
     cache_entry = _get_or_create_model_cache(project_dir, model_name)
     frd_path = cache_entry["frd_path"]
     if not os.path.isfile(frd_path):
@@ -339,6 +463,35 @@ def load_base_result_mesh(project_dir, model_name, mode_index):
     else:
         dataset.field_data["AutoWarpFactor"] = [1.0]
 
+    raw_base_disp_mm = 0.0
+    try:
+        ymin_sets, _ = parse_mesh_node_sets(inp_path, set_names=("YMIN",))
+        ymin_indices = [
+            node_mapping[nid]
+            for nid in ymin_sets.get("YMIN", set())
+            if nid in node_mapping and 0 <= node_mapping[nid] < dataset.n_points
+        ]
+        if ymin_indices:
+            raw_base_disp_mm = abs(float(np.mean(vectors[ymin_indices, 1])))
+    except Exception:  # noqa: BLE001
+        raw_base_disp_mm = 0.0
+    dataset.field_data["RawBaseDispMM"] = [raw_base_disp_mm]
+
+    stress_map = parse_frd_stress_for_mode(frd_path, int(mode_index))
+    if stress_map:
+        stress_arr = np.zeros((dataset.n_points, 6), dtype=float)
+        for nid, tensor in stress_map.items():
+            mapped_idx = node_mapping.get(nid)
+            if mapped_idx is not None and 0 <= mapped_idx < dataset.n_points:
+                stress_arr[mapped_idx] = tensor
+        dataset.point_data["_Raw_Von_Mises_MPa"] = compute_von_mises(stress_arr)
+        dataset.point_data["_Raw_Max_Principal_MPa"] = compute_max_principal_stress(stress_arr)
+        dataset.field_data["HasStressData"] = [1]
+    else:
+        dataset.field_data["HasStressData"] = [0]
+
+    apply_amplitude_scaling(dataset, input_amplitude_um=input_amplitude_um)
+
     return dataset, vector_name
 
 
@@ -364,7 +517,65 @@ def load_base_mesh_preview(project_dir, model_name, target_sets=("YMIN", "YMAX")
     return preview
 
 
-def warp_result_mesh(base_mesh, slider_value):
+def get_scalar_display_meta(mesh, requested_scalar: Optional[str] = None) -> dict:
+    """Resolve scalar name, unit-labeled colorbar title, colormap, and clim for ``mesh``."""
+    requested = str(requested_scalar or SCALAR_DISP_MAG).strip() or SCALAR_DISP_MAG
+    fallback_used = False
+
+    if mesh is not None and hasattr(mesh, "point_data") and requested in mesh.point_data:
+        resolved = requested
+    elif mesh is not None and hasattr(mesh, "point_data") and SCALAR_DISP_MAG in mesh.point_data:
+        fallback_used = requested != SCALAR_DISP_MAG
+        resolved = SCALAR_DISP_MAG
+    else:
+        fallback_used = requested != "Displacement_Magnitude"
+        resolved = "Displacement_Magnitude"
+
+    is_scaled = True
+    if mesh is not None and hasattr(mesh, "field_data") and "IsPhysicallyScaled" in mesh.field_data:
+        try:
+            is_scaled = bool(int(mesh.field_data["IsPhysicallyScaled"][0]))
+        except (TypeError, ValueError, IndexError):
+            is_scaled = True
+
+    vals = (
+        np.asarray(mesh.point_data[resolved], dtype=float)
+        if mesh is not None and hasattr(mesh, "point_data") and resolved in mesh.point_data
+        else np.array([0.0], dtype=float)
+    )
+    finite_vals = vals[np.isfinite(vals)]
+    if finite_vals.size == 0:
+        finite_vals = np.array([0.0], dtype=float)
+
+    if resolved == SCALAR_DISP_Y:
+        unit = "µm" if is_scaled else "raw mm"
+        cmap = "coolwarm"
+        max_abs = max(float(np.max(np.abs(finite_vals))), 1e-12)
+        clim = [-max_abs, max_abs]
+    elif resolved in STRESS_SCALARS:
+        unit = "MPa" if is_scaled else "raw MPa"
+        cmap = "turbo"
+        vmin = float(np.min(finite_vals))
+        vmax = float(np.max(finite_vals))
+        clim = [vmin, vmax if (vmax - vmin) >= 1e-12 else vmin + 1e-12]
+    else:
+        unit = "µm" if is_scaled else "raw mm"
+        cmap = "turbo"
+        vmin = float(np.min(finite_vals))
+        vmax = float(np.max(finite_vals))
+        clim = [vmin, vmax if (vmax - vmin) >= 1e-12 else vmin + 1e-12]
+
+    return {
+        "scalar_name": resolved,
+        "colorbar_title": f"{resolved} [{unit}]",
+        "cmap": cmap,
+        "clim": clim,
+        "fallback_used": fallback_used,
+        "is_physically_scaled": is_scaled,
+    }
+
+
+def warp_result_mesh(base_mesh, slider_value, scalar_name: Optional[str] = None):
     slider_pct = float(slider_value) / 100.0
     auto_scale = base_mesh.field_data.get("AutoWarpFactor", [1.0])[0]
     final_factor = slider_pct * auto_scale
@@ -372,11 +583,103 @@ def warp_result_mesh(base_mesh, slider_value):
 
     warped = base_mesh.warp_by_vector(vector_name, factor=final_factor)
 
-    magnitude = np.linalg.norm(warped.point_data[vector_name], axis=1)
-    scalar_name = "Displacement_Magnitude"
-    warped.point_data[scalar_name] = magnitude
+    if SCALAR_DISP_MAG not in warped.point_data:
+        warped.point_data[SCALAR_DISP_MAG] = np.linalg.norm(warped.point_data[vector_name], axis=1)
+    warped.point_data["Displacement_Magnitude"] = np.asarray(
+        warped.point_data[SCALAR_DISP_MAG], dtype=float
+    )
 
-    return warped, scalar_name
+    meta = get_scalar_display_meta(warped, scalar_name)
+    return warped, meta["scalar_name"]
+
+
+def sample_stress_along_line(
+    grid,
+    point_a,
+    point_b,
+    scalar_name: str = SCALAR_VON_MISES,
+    resolution: int = 100,
+):
+    """Sample ``scalar_name`` along a 1D line from ``point_a`` to ``point_b`` on ``grid``."""
+    if grid is None or not hasattr(grid, "point_data") or scalar_name not in grid.point_data:
+        raise KeyError(f"Scalar field {scalar_name!r} is not present on the mesh.")
+
+    p_a = np.asarray(point_a, dtype=float)
+    p_b = np.asarray(point_b, dtype=float)
+    line = pv.Line(p_a, p_b, resolution=int(resolution))
+    distances_mm = np.linalg.norm(line.points - p_a, axis=1)
+
+    sampled = line.sample(grid)
+    values = np.asarray(sampled.point_data[scalar_name], dtype=float).copy()
+    if "vtkValidPointMask" in sampled.point_data:
+        valid_mask = np.asarray(sampled.point_data["vtkValidPointMask"])
+        values[valid_mask == 0] = np.nan
+
+    return distances_mm, values
+
+
+_PLANE_CONFIGS = {
+    "xoy": ((0.0, 0.0, 1.0), (0, 1), 2, "Z", "xOy"),
+    "xoz": ((0.0, 1.0, 0.0), (0, 2), 1, "Y", "xOz"),
+    "yoz": ((1.0, 0.0, 0.0), (1, 2), 0, "X", "yOz"),
+}
+
+
+def slice_stress_on_plane(
+    grid,
+    plane_type: str,
+    origin_coord: float,
+    scalar_name: str = SCALAR_VON_MISES,
+) -> dict:
+    """Slice ``grid`` with a Cartesian plane and return triangulated 2D contour data."""
+    if grid is None or not hasattr(grid, "point_data") or scalar_name not in grid.point_data:
+        raise KeyError(f"Scalar field {scalar_name!r} is not present on the mesh.")
+
+    plane_key = str(plane_type or "").strip().split()[0].lower()
+    if plane_key not in _PLANE_CONFIGS:
+        raise ValueError(f"Unsupported plane_type: {plane_type!r}. Expected xOy, xOz, or yOz.")
+
+    normal, (u_idx, v_idx), axis_idx, axis_name, plane_short = _PLANE_CONFIGS[plane_key]
+    xmin, xmax, ymin, ymax, zmin, zmax = grid.bounds
+    origin = [0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin + zmax)]
+    origin[axis_idx] = float(origin_coord)
+
+    sliced = grid.slice(normal=normal, origin=tuple(origin))
+    if sliced.n_points == 0 or sliced.n_cells == 0:
+        raise ValueError(
+            f"Plane {plane_short} at {axis_name}={float(origin_coord):.3f} mm did not intersect the mesh."
+        )
+
+    tri_mesh = sliced.triangulate()
+    triangles_list = []
+    if hasattr(tri_mesh, "faces") and len(tri_mesh.faces) > 0:
+        faces = np.asarray(tri_mesh.faces, dtype=int)
+        pos = 0
+        total = len(faces)
+        while pos < total:
+            cnt = int(faces[pos])
+            if cnt == 3 and (pos + 3) < total:
+                triangles_list.append(faces[pos + 1: pos + 4])
+            elif cnt > 3 and (pos + cnt) < total:
+                v0 = faces[pos + 1]
+                for k in range(2, cnt):
+                    triangles_list.append([v0, faces[pos + k], faces[pos + k + 1]])
+            pos += cnt + 1
+
+    if not triangles_list:
+        raise ValueError("Cross-section slice produced no triangular cells.")
+
+    pts = np.asarray(tri_mesh.points, dtype=float)
+    return {
+        "u": pts[:, u_idx].copy(),
+        "v": pts[:, v_idx].copy(),
+        "triangles": np.asarray(triangles_list, dtype=int),
+        "scalars": np.asarray(tri_mesh.point_data[scalar_name], dtype=float).copy(),
+        "plane_label": f"{plane_short} ({axis_name} = {float(origin_coord):.2f} mm)",
+        "normal": normal,
+        "origin": tuple(origin),
+        "slice_mesh": tri_mesh,
+    }
 
 
 def clear_inspection_cache():

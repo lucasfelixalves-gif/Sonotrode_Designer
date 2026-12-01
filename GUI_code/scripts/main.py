@@ -126,6 +126,9 @@ class MainWindow(QMainWindow):
             self.widgets.animation_timer.stop()
         if hasattr(self.widgets, 'sim_timer') and self.widgets.sim_timer.isActive():
             self.widgets.sim_timer.stop()
+
+        if hasattr(self, "results_controller") and hasattr(self.results_controller, "close_all_popups"):
+            self.results_controller.close_all_popups()
         
         # Close plotters to destroy VTK OpenGL context safely
         if hasattr(self.widgets, 'plotter') and self.widgets.plotter is not None:
